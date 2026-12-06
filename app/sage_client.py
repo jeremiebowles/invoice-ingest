@@ -4,6 +4,7 @@ import os
 import hashlib
 import logging
 import base64
+import re
 import time
 from datetime import date, timedelta
 from typing import Any, Dict, Optional
@@ -1083,3 +1084,105 @@ def count_purchase_invoices(
             access_token, business_id, "purchase_credit_notes", date_from, date_to
         )
     return {"invoices": invoices, "credits": credits, "total": invoices + credits}
+
+
+# --- Read-only gateway (used by the yearend reconciliation project) ---------
+
+# Sage resources that GET /sage/read may fetch. Read-only: the gateway never
+# issues anything other than GET. Add a resource here only if it is safe to
+# expose to any caller holding the basic-auth credentials.
+SAGE_READ_ALLOWLIST = frozenset(
+    {
+        "bank_accounts",
+        "bank_deposits",
+        "bank_reconciliations",
+        "bank_transfers",
+        "contact_allocations",
+        "contact_payments",
+        "contacts",
+        "financial_settings",
+        "journal_codes",
+        "journals",
+        "ledger_accounts",
+        "ledger_entries",
+        "other_payments",
+        "payment_methods",
+        "purchase_credit_notes",
+        "purchase_invoices",
+        "sales_credit_notes",
+        "sales_invoices",
+        "tax_rates",
+        "transaction_types",
+        "transactions",
+    }
+)
+
+_READ_PATH_RE = re.compile(r"^([a-z_]+)(?:/([A-Za-z0-9_-]{1,64}))?$")
+_READ_RESERVED_PARAMS = frozenset({"path", "all_pages", "max_pages"})
+
+
+def validate_read_path(path: str) -> str:
+    """Return a normalised Sage path if it is an allowlisted read, else raise ValueError.
+
+    Accepts "<resource>" or "<resource>/<id>". Rejects anything with extra
+    segments, query strings, dots or unknown resources.
+    """
+    cleaned = (path or "").strip().strip("/")
+    match = _READ_PATH_RE.match(cleaned)
+    if not match:
+        raise ValueError("path must be '<resource>' or '<resource>/<id>'")
+    if match.group(1) not in SAGE_READ_ALLOWLIST:
+        raise ValueError(f"resource '{match.group(1)}' is not in the read allowlist")
+    return cleaned
+
+
+def sage_read(
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    all_pages: bool = False,
+    max_pages: int = 20,
+) -> Dict[str, Any]:
+    """GET an allowlisted Sage resource. With all_pages, follows $next and merges $items."""
+    clean_path = validate_read_path(path)
+    query = {k: v for k, v in (params or {}).items() if k not in _READ_RESERVED_PARAMS}
+    if all_pages and "items_per_page" not in query and "/" not in clean_path:
+        query["items_per_page"] = 200
+
+    access_token = _refresh_access_token()
+    business_id = _get_env("SAGE_BUSINESS_ID")
+    headers = _sage_headers(access_token, business_id)
+
+    url: Optional[str] = f"{SAGE_API_BASE}/{clean_path}"
+    first: Optional[Dict[str, Any]] = None
+    items: list[Any] = []
+    pages = 0
+    max_pages = max(1, min(int(max_pages), 50))
+    while url and pages < max_pages:
+        resp = requests.get(url, headers=headers, params=query, timeout=30)
+        pages += 1
+        if resp.status_code >= 400:
+            return {
+                "status": "error",
+                "http_status": resp.status_code,
+                "body": resp.text[:1000],
+                "path": clean_path,
+            }
+        data = resp.json()
+        if first is None:
+            first = data
+        if not all_pages or "$items" not in data:
+            return {"status": "ok", "path": clean_path, "pages": pages, "data": data}
+        items.extend(data.get("$items") or [])
+        nxt = data.get("$next")
+        url = f"{SAGE_API_BASE}{nxt}" if nxt and nxt.startswith("/") else nxt
+        query = None  # $next already carries the query string
+
+    return {
+        "status": "ok",
+        "path": clean_path,
+        "pages": pages,
+        "truncated": bool(url),
+        "total": (first or {}).get("$total"),
+        "count": len(items),
+        "items": items,
+    }

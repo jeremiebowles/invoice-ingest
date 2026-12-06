@@ -1543,6 +1543,33 @@ async def sage_contact_invoices(
     return {"status": "ok", "endpoint": endpoint, "count": len(items), "items": items}
 
 
+@app.get("/sage/read")
+async def sage_read_endpoint(
+    request: Request,
+    path: str,
+    all_pages: bool = False,
+    max_pages: int = 20,
+) -> Dict[str, Any]:
+    """Read-only gateway to allowlisted Sage resources.
+
+    Lets other projects (e.g. yearend bank reconciliation) read Sage without
+    holding their own refresh token, which would race with this service's
+    token rotation. Any query params besides path/all_pages/max_pages are
+    passed through to Sage (e.g. from_date, to_date, ledger_account_id,
+    attributes).
+    """
+    from app.sage_client import sage_read, validate_read_path
+    _check_basic_auth(request)
+    if not SAGE_ENABLED:
+        return {"status": "disabled"}
+    try:
+        validate_read_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    passthrough = {k: v for k, v in request.query_params.items()}
+    return sage_read(path, passthrough, all_pages=all_pages, max_pages=max_pages)
+
+
 @app.get("/sage/debug-businesses")
 async def sage_debug_businesses(request: Request) -> Dict[str, Any]:
     """Check what Sage businesses the token has access to and what SAGE_BUSINESS_ID is set to."""

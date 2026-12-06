@@ -159,3 +159,72 @@ def test_post_defaults_due_date_to_30_days(monkeypatch):
     sent = _capture_post(monkeypatch)
     sage_client.post_purchase_invoice(_invoice())
     assert sent["purchase_invoice"]["due_date"] == "2026-05-31"
+
+
+# --- /sage/read gateway path validation -------------------------------------
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("bank_accounts", "bank_accounts"),
+        ("/ledger_entries/", "ledger_entries"),
+        ("bank_accounts/abc123DEF", "bank_accounts/abc123DEF"),
+    ],
+)
+def test_validate_read_path_accepts_allowlisted(path, expected):
+    assert sage_client.validate_read_path(path) == expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "businesses",
+        "bank_accounts/abc/def",
+        "../token",
+        "bank_accounts?x=1",
+        "bank_accounts/a.b",
+        "https://evil.example/bank_accounts",
+    ],
+)
+def test_validate_read_path_rejects(path):
+    with pytest.raises(ValueError):
+        sage_client.validate_read_path(path)
+
+
+def test_sage_read_follows_pages_and_only_gets(monkeypatch):
+    calls = []
+
+    class _R:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+    pages = [
+        {"$total": 3, "$items": [{"id": 1}, {"id": 2}], "$next": "/ledger_entries?page=2"},
+        {"$total": 3, "$items": [{"id": 3}], "$next": None},
+    ]
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        calls.append((url, params))
+        return _R(pages[len(calls) - 1])
+
+    def forbidden(*a, **k):
+        raise AssertionError("gateway must only GET")
+
+    monkeypatch.setattr(sage_client, "_refresh_access_token", lambda: "tok")
+    monkeypatch.setattr(sage_client.requests, "get", fake_get)
+    monkeypatch.setattr(sage_client.requests, "post", forbidden)
+    monkeypatch.setattr(sage_client.requests, "put", forbidden)
+    monkeypatch.setattr(sage_client.requests, "delete", forbidden)
+
+    out = sage_client.sage_read(
+        "ledger_entries", {"from_date": "2026-01-01", "path": "x", "all_pages": "true"}, all_pages=True
+    )
+    assert out["count"] == 3 and out["truncated"] is False and out["total"] == 3
+    assert calls[0][1] == {"from_date": "2026-01-01", "items_per_page": 200}
+    assert calls[1] == ("https://api.accounting.sage.com/v3.1/ledger_entries?page=2", None)
