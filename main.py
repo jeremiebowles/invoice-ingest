@@ -1570,6 +1570,73 @@ async def sage_read_endpoint(
     return sage_read(path, passthrough, all_pages=all_pages, max_pages=max_pages)
 
 
+async def _bank_json(request: Request) -> Dict[str, Any]:
+    _check_basic_auth(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="JSON payload must be an object")
+    return payload
+
+
+def _bank_call(fn, payload: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+    """Run a bank-entry function; dry_run unless the caller sends "dry_run": false."""
+    if not SAGE_ENABLED:
+        return {"status": "disabled"}
+    try:
+        on_date = date.fromisoformat(str(payload.get("date")))
+        return fn(on_date=on_date, dry_run=payload.get("dry_run") is not False, **kwargs)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@app.post("/sage/bank-transfer")
+async def sage_bank_transfer(request: Request) -> Dict[str, Any]:
+    """Transfer between two Sage bank accounts (yearend). Dry run unless "dry_run": false."""
+    from app.sage_client import post_bank_transfer
+    p = await _bank_json(request)
+    return _bank_call(
+        post_bank_transfer, p,
+        from_bank_account_id=p.get("from_bank_account_id"),
+        to_bank_account_id=p.get("to_bank_account_id"),
+        amount=p.get("amount"),
+        reference=str(p.get("reference") or ""),
+        description=str(p.get("description") or ""),
+    )
+
+
+@app.post("/sage/bank-entry")
+async def sage_bank_entry(request: Request) -> Dict[str, Any]:
+    """Bank payment/receipt split across nominal codes (yearend). Dry run unless "dry_run": false."""
+    from app.sage_client import post_bank_entry
+    p = await _bank_json(request)
+    return _bank_call(
+        post_bank_entry, p,
+        kind=str(p.get("kind") or ""),
+        bank_account_id=p.get("bank_account_id"),
+        reference=str(p.get("reference") or ""),
+        lines=p.get("lines") or [],
+        contact_id=p.get("contact_id"),
+    )
+
+
+@app.post("/sage/supplier-payment")
+async def sage_supplier_payment(request: Request) -> Dict[str, Any]:
+    """Pay existing purchase invoices from a bank account (yearend). Dry run unless "dry_run": false."""
+    from app.sage_client import post_supplier_payment
+    p = await _bank_json(request)
+    return _bank_call(
+        post_supplier_payment, p,
+        bank_account_id=p.get("bank_account_id"),
+        contact_id=p.get("contact_id"),
+        amount=p.get("amount"),
+        reference=str(p.get("reference") or ""),
+        allocations=p.get("allocations") or [],
+    )
+
+
 @app.get("/sage/debug-businesses")
 async def sage_debug_businesses(request: Request) -> Dict[str, Any]:
     """Check what Sage businesses the token has access to and what SAGE_BUSINESS_ID is set to."""

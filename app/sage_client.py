@@ -1186,3 +1186,198 @@ def sage_read(
         "count": len(items),
         "items": items,
     }
+
+
+# --- Bank entries (used by yearend reconciliation; each post needs the user's OK) ---
+#
+# Specific write operations, not a generic pass-through. Every function:
+#   * defaults to dry_run=True, returning the Sage payload without posting;
+#   * refuses to post if an entry with the same bank account, date, amount and
+#     reference already exists (so re-running a batch can't double-post).
+
+NO_VAT_TAX_RATE_ID = "GB_NO_TAX"
+
+
+def _money(value: Any) -> float:
+    amount = round(float(value), 2)
+    if amount <= 0:
+        raise ValueError(f"amount must be positive, got {value}")
+    return amount
+
+
+def _existing_entries(
+    access_token: str,
+    business_id: str,
+    resource: str,
+    on_date: str,
+    params: Optional[Dict[str, Any]] = None,
+) -> list[Dict[str, Any]]:
+    resp = requests.get(
+        f"{SAGE_API_BASE}/{resource}",
+        headers=_sage_headers(access_token, business_id),
+        params={"from_date": on_date, "to_date": on_date, "attributes": "all",
+                "items_per_page": 200, **(params or {})},
+        timeout=30,
+    )
+    _raise_for_status_with_body(resp, f"Sage {resource} duplicate check")
+    return [it for it in resp.json().get("$items") or [] if isinstance(it, dict)]
+
+
+def _same(it: Dict[str, Any], amount_field: str, amount: float, reference: str) -> bool:
+    return (
+        round(float(it.get(amount_field) or 0), 2) == amount
+        and (it.get("reference") or "").strip() == reference.strip()
+    )
+
+
+def _post(access_token: str, business_id: str, resource: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    resp = requests.post(
+        f"{SAGE_API_BASE}/{resource}",
+        headers=_sage_headers(access_token, business_id),
+        json=payload,
+        timeout=30,
+    )
+    logger.info("Sage %s POST: HTTP %s body_preview=%s", resource, resp.status_code, (resp.text or "")[:500])
+    _raise_for_status_with_body(resp, f"Sage {resource}")
+    return resp.json()
+
+
+def post_bank_transfer(
+    from_bank_account_id: str,
+    to_bank_account_id: str,
+    on_date: date,
+    amount: Any,
+    reference: str,
+    description: str = "",
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    amount = _money(amount)
+    if from_bank_account_id == to_bank_account_id:
+        raise ValueError("from and to bank accounts must differ")
+    payload = {
+        "bank_transfer": {
+            "from_bank_account_id": from_bank_account_id,
+            "to_bank_account_id": to_bank_account_id,
+            "date": on_date.isoformat(),
+            "amount": amount,
+            "reference": reference,
+            "description": description or reference,
+        }
+    }
+    if dry_run:
+        return {"status": "dry_run", "payload": payload}
+    business_id = _get_env("SAGE_BUSINESS_ID")
+    access_token = _refresh_access_token()
+    for it in _existing_entries(access_token, business_id, "bank_transfers", on_date.isoformat()):
+        if (_same(it, "amount", amount, reference)
+                and (it.get("from_bank_account") or {}).get("id") == from_bank_account_id
+                and (it.get("to_bank_account") or {}).get("id") == to_bank_account_id):
+            return {"status": "skipped", "reason": "already_exists", "id": it.get("id")}
+    return {"status": "posted", "result": _post(access_token, business_id, "bank_transfers", payload)}
+
+
+def post_bank_entry(
+    kind: str,
+    bank_account_id: str,
+    on_date: date,
+    reference: str,
+    lines: list[Dict[str, Any]],
+    contact_id: Optional[str] = None,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """A bank payment or receipt split across nominal codes (Sage other_payments).
+
+    lines: [{"nominal_code": 7606, "amount": 81.96, "details": "...",
+             "tax_rate_id": optional, "tax_amount": optional}]
+    amount is the gross line total. Without tax_rate_id the line is No VAT.
+    """
+    if kind not in ("payment", "receipt"):
+        raise ValueError("kind must be 'payment' or 'receipt'")
+    if not lines:
+        raise ValueError("at least one line is required")
+    business_id = _get_env("SAGE_BUSINESS_ID")
+    access_token = None if dry_run else _refresh_access_token()
+
+    payment_lines = []
+    for line in lines:
+        gross = _money(line["amount"])
+        tax = round(float(line.get("tax_amount") or 0), 2)
+        if tax and not line.get("tax_rate_id"):
+            raise ValueError("tax_amount given without tax_rate_id")
+        if tax < 0 or tax >= gross:
+            raise ValueError(f"bad tax_amount {tax} for line amount {gross}")
+        code = int(line["nominal_code"])
+        ledger_id = (
+            _lookup_ledger_account_id(access_token, business_id, code) if access_token else f"<{code}>"
+        )
+        if not ledger_id:
+            raise ValueError(f"no Sage ledger account with nominal code {code}")
+        payment_lines.append(
+            {
+                "ledger_account_id": ledger_id,
+                "details": line.get("details") or reference,
+                "net_amount": round(gross - tax, 2),
+                "tax_amount": tax,
+                "total_amount": gross,
+                "tax_rate_id": line.get("tax_rate_id") or NO_VAT_TAX_RATE_ID,
+            }
+        )
+    total = round(sum(l["total_amount"] for l in payment_lines), 2)
+    body: Dict[str, Any] = {
+        "transaction_type_id": "OTHER_PAYMENT" if kind == "payment" else "OTHER_RECEIPT",
+        "bank_account_id": bank_account_id,
+        "date": on_date.isoformat(),
+        "reference": reference,
+        "total_amount": total,
+        "net_amount": round(sum(l["net_amount"] for l in payment_lines), 2),
+        "tax_amount": round(sum(l["tax_amount"] for l in payment_lines), 2),
+        "payment_lines": payment_lines,
+    }
+    if contact_id:
+        body["contact_id"] = contact_id
+    payload = {"other_payment": body}
+    if dry_run:
+        return {"status": "dry_run", "payload": payload}
+    for it in _existing_entries(access_token, business_id, "other_payments", on_date.isoformat(),
+                                {"bank_account_id": bank_account_id}):
+        if _same(it, "total_amount", total, reference):
+            return {"status": "skipped", "reason": "already_exists", "id": it.get("id")}
+    return {"status": "posted", "result": _post(access_token, business_id, "other_payments", payload)}
+
+
+def post_supplier_payment(
+    bank_account_id: str,
+    contact_id: str,
+    on_date: date,
+    amount: Any,
+    reference: str,
+    allocations: list[Dict[str, Any]],
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Pay existing purchase invoices: allocations [{"invoice_id": ..., "amount": ...}] must sum to amount."""
+    amount = _money(amount)
+    allocated = [
+        {"artefact_id": a["invoice_id"], "amount": _money(a["amount"])} for a in allocations
+    ]
+    if round(sum(a["amount"] for a in allocated), 2) != amount:
+        raise ValueError("allocations must add up to the payment amount")
+    payload = {
+        "contact_payment": {
+            "transaction_type_id": "VENDOR_PAYMENT",
+            "contact_id": contact_id,
+            "bank_account_id": bank_account_id,
+            "date": on_date.isoformat(),
+            "total_amount": amount,
+            "reference": reference,
+            "allocated_artefacts": allocated,
+        }
+    }
+    if dry_run:
+        return {"status": "dry_run", "payload": payload}
+    business_id = _get_env("SAGE_BUSINESS_ID")
+    access_token = _refresh_access_token()
+    for it in _existing_entries(access_token, business_id, "contact_payments", on_date.isoformat(),
+                                {"contact_id": contact_id, "bank_account_id": bank_account_id}):
+        if _same(it, "total_amount", amount, reference):
+            return {"status": "skipped", "reason": "already_exists", "id": it.get("id")}
+    return {"status": "posted", "result": _post(access_token, business_id, "contact_payments", payload)}

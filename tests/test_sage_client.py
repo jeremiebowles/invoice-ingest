@@ -228,3 +228,78 @@ def test_sage_read_follows_pages_and_only_gets(monkeypatch):
     assert out["count"] == 3 and out["truncated"] is False and out["total"] == 3
     assert calls[0][1] == {"from_date": "2026-01-01", "items_per_page": 200}
     assert calls[1] == ("https://api.accounting.sage.com/v3.1/ledger_entries?page=2", None)
+
+
+# --- bank entries -----------------------------------------------------------
+
+def test_bank_transfer_dry_run_posts_nothing(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("no HTTP in dry run")
+    monkeypatch.setattr(sage_client.requests, "post", boom)
+    monkeypatch.setattr(sage_client.requests, "get", boom)
+    out = sage_client.post_bank_transfer("coop", "paypal", date(2025, 4, 30), "125.00", "PayPal top-ups Apr25")
+    assert out["status"] == "dry_run"
+    assert out["payload"]["bank_transfer"]["amount"] == 125.0
+
+
+def test_bank_transfer_rejects_bad_input():
+    with pytest.raises(ValueError):
+        sage_client.post_bank_transfer("a", "a", date(2025, 4, 30), 10, "x")
+    with pytest.raises(ValueError):
+        sage_client.post_bank_transfer("a", "b", date(2025, 4, 30), -10, "x")
+
+
+def _live(monkeypatch, existing):
+    posted = []
+    monkeypatch.setattr(sage_client, "_refresh_access_token", lambda: "tok")
+    monkeypatch.setattr(sage_client, "_get_env", lambda name: "biz")
+    monkeypatch.setattr(sage_client, "_lookup_ledger_account_id", lambda t, b, code: f"led-{code}")
+    monkeypatch.setattr(sage_client.requests, "get", lambda *a, **k: _Resp(200, {"$items": existing}))
+    monkeypatch.setattr(sage_client.requests, "post",
+                        lambda url, **k: posted.append((url, k["json"])) or _Resp(201, {"id": "new"}))
+    return posted
+
+
+def test_bank_entry_posts_lines_and_totals(monkeypatch):
+    posted = _live(monkeypatch, [])
+    out = sage_client.post_bank_entry(
+        "payment", "paypal", date(2025, 4, 30), "PayPal Apr25",
+        [{"nominal_code": 7606, "amount": 58.80, "tax_rate_id": "GB_STANDARD", "tax_amount": 9.80},
+         {"nominal_code": 5700, "amount": "79.28"}],
+        dry_run=False,
+    )
+    assert out["status"] == "posted"
+    url, body = posted[0]
+    assert url.endswith("/other_payments")
+    op = body["other_payment"]
+    assert op["transaction_type_id"] == "OTHER_PAYMENT"
+    assert op["total_amount"] == 138.08 and op["tax_amount"] == 9.8 and op["net_amount"] == 128.28
+    assert op["payment_lines"][1]["tax_rate_id"] == "GB_NO_TAX"
+    assert op["payment_lines"][0]["ledger_account_id"] == "led-7606"
+
+
+def test_bank_entry_skips_duplicate(monkeypatch):
+    posted = _live(monkeypatch, [{"id": "old", "total_amount": "79.28", "reference": "PayPal Apr25"}])
+    out = sage_client.post_bank_entry("payment", "paypal", date(2025, 4, 30), "PayPal Apr25",
+                                      [{"nominal_code": 5700, "amount": 79.28}], dry_run=False)
+    assert out == {"status": "skipped", "reason": "already_exists", "id": "old"}
+    assert posted == []
+
+
+def test_bank_entry_rejects_tax_without_rate():
+    with pytest.raises(ValueError):
+        sage_client.post_bank_entry("payment", "p", date(2025, 4, 30), "r",
+                                    [{"nominal_code": 7606, "amount": 10, "tax_amount": 1}])
+
+
+def test_supplier_payment_allocations_must_add_up(monkeypatch):
+    with pytest.raises(ValueError):
+        sage_client.post_supplier_payment("paypal", "ebay", date(2025, 5, 29), 26.99, "r",
+                                          [{"invoice_id": "i1", "amount": 20}])
+    posted = _live(monkeypatch, [])
+    out = sage_client.post_supplier_payment("paypal", "ebay", date(2025, 5, 29), 26.99, "r",
+                                            [{"invoice_id": "i1", "amount": 26.99}], dry_run=False)
+    assert out["status"] == "posted"
+    cp = posted[0][1]["contact_payment"]
+    assert cp["transaction_type_id"] == "VENDOR_PAYMENT"
+    assert cp["allocated_artefacts"] == [{"artefact_id": "i1", "amount": 26.99}]
