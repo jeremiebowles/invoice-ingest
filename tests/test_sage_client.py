@@ -309,3 +309,16 @@ def test_bank_entry_rejects_long_details():
     with pytest.raises(ValueError):
         sage_client.post_bank_entry("payment", "p", date(2025, 4, 30), "r",
                                     [{"nominal_code": 5700, "amount": 10, "details": "x" * 51}])
+
+
+def test_supplier_payment_on_account(monkeypatch):
+    with pytest.raises(ValueError):  # no allocations without the explicit flag
+        sage_client.post_supplier_payment("coop", "yu", date(2026, 1, 26), 1977.49, "r", [])
+    with pytest.raises(ValueError):  # on account can't also allocate
+        sage_client.post_supplier_payment("coop", "yu", date(2026, 1, 26), 10, "r",
+                                          [{"invoice_id": "i", "amount": 10}], on_account=True)
+    posted = _live(monkeypatch, [])
+    out = sage_client.post_supplier_payment("coop", "yu", date(2026, 1, 26), 1977.49, "r", [],
+                                            dry_run=False, on_account=True)
+    assert out["status"] == "posted"
+    assert "allocated_artefacts" not in posted[0][1]["contact_payment"]

@@ -1356,13 +1356,21 @@ def post_supplier_payment(
     reference: str,
     allocations: list[Dict[str, Any]],
     dry_run: bool = True,
+    on_account: bool = False,
 ) -> Dict[str, Any]:
-    """Pay existing purchase invoices: allocations [{"invoice_id": ..., "amount": ...}] must sum to amount."""
+    """Pay existing purchase invoices: allocations [{"invoice_id": ..., "amount": ...}] must sum to amount.
+
+    With on_account=True and no allocations, the payment is left unallocated on the
+    supplier's account (e.g. a utility DD that doesn't match a single bill).
+    """
     amount = _money(amount)
     allocated = [
         {"artefact_id": a["invoice_id"], "amount": _money(a["amount"])} for a in allocations
     ]
-    if round(sum(a["amount"] for a in allocated), 2) != amount:
+    if on_account:
+        if allocated:
+            raise ValueError("an on-account payment can't have allocations")
+    elif round(sum(a["amount"] for a in allocated), 2) != amount:
         raise ValueError("allocations must add up to the payment amount")
     payload = {
         "contact_payment": {
@@ -1372,7 +1380,7 @@ def post_supplier_payment(
             "date": on_date.isoformat(),
             "total_amount": amount,
             "reference": reference,
-            "allocated_artefacts": allocated,
+            **({"allocated_artefacts": allocated} if allocated else {}),
         }
     }
     if dry_run:
