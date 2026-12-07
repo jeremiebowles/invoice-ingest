@@ -1306,6 +1306,9 @@ def post_bank_entry(
             raise ValueError("tax_amount given without tax_rate_id")
         if tax < 0 or tax >= gross:
             raise ValueError(f"bad tax_amount {tax} for line amount {gross}")
+        details = line.get("details") or reference
+        if len(details) > 50:
+            raise ValueError(f"line details over Sage's 50-character limit: {details!r}")
         code = int(line["nominal_code"])
         ledger_id = (
             _lookup_ledger_account_id(access_token, business_id, code) if access_token else f"<{code}>"
@@ -1315,7 +1318,7 @@ def post_bank_entry(
         payment_lines.append(
             {
                 "ledger_account_id": ledger_id,
-                "details": line.get("details") or reference,
+                "details": details,
                 "net_amount": round(gross - tax, 2),
                 "tax_amount": tax,
                 "total_amount": gross,

@@ -303,3 +303,9 @@ def test_supplier_payment_allocations_must_add_up(monkeypatch):
     cp = posted[0][1]["contact_payment"]
     assert cp["transaction_type_id"] == "VENDOR_PAYMENT"
     assert cp["allocated_artefacts"] == [{"artefact_id": "i1", "amount": 26.99}]
+
+
+def test_bank_entry_rejects_long_details():
+    with pytest.raises(ValueError):
+        sage_client.post_bank_entry("payment", "p", date(2025, 4, 30), "r",
+                                    [{"nominal_code": 5700, "amount": 10, "details": "x" * 51}])
