@@ -1357,11 +1357,14 @@ def post_supplier_payment(
     allocations: list[Dict[str, Any]],
     dry_run: bool = True,
     on_account: bool = False,
+    refund: bool = False,
 ) -> Dict[str, Any]:
     """Pay existing purchase invoices: allocations [{"invoice_id": ..., "amount": ...}] must sum to amount.
 
     With on_account=True and no allocations, the payment is left unallocated on the
     supplier's account (e.g. a utility DD that doesn't match a single bill).
+    With refund=True it is money back from the supplier into the bank (VENDOR_REFUND),
+    e.g. to reverse a payment that never left the bank when the original is locked.
     """
     amount = _money(amount)
     allocated = [
@@ -1374,7 +1377,7 @@ def post_supplier_payment(
         raise ValueError("allocations must add up to the payment amount")
     payload = {
         "contact_payment": {
-            "transaction_type_id": "VENDOR_PAYMENT",
+            "transaction_type_id": "VENDOR_REFUND" if refund else "VENDOR_PAYMENT",
             "contact_id": contact_id,
             "bank_account_id": bank_account_id,
             "date": on_date.isoformat(),

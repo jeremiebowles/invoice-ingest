@@ -1637,6 +1637,7 @@ async def sage_supplier_payment(request: Request) -> Dict[str, Any]:
         reference=str(p.get("reference") or ""),
         allocations=p.get("allocations") or [],
         on_account=p.get("on_account") is True,
+        refund=p.get("refund") is True,
     )
 
 

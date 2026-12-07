@@ -322,3 +322,9 @@ def test_supplier_payment_on_account(monkeypatch):
                                             dry_run=False, on_account=True)
     assert out["status"] == "posted"
     assert "allocated_artefacts" not in posted[0][1]["contact_payment"]
+
+
+def test_supplier_refund_type(monkeypatch):
+    out = sage_client.post_supplier_payment("coop", "yu", date(2025, 12, 31), 1652.48, "r", [],
+                                            on_account=True, refund=True)
+    assert out["payload"]["contact_payment"]["transaction_type_id"] == "VENDOR_REFUND"
