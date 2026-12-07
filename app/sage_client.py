@@ -1395,3 +1395,38 @@ def post_supplier_payment(
         if _same(it, "total_amount", amount, reference):
             return {"status": "skipped", "reason": "already_exists", "id": it.get("id")}
     return {"status": "posted", "result": _post(access_token, business_id, "contact_payments", payload)}
+
+
+def post_supplier_allocation(
+    contact_id: str,
+    on_date: date,
+    artefacts: list[Dict[str, Any]],
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Match a supplier's existing items against each other (VENDOR_ALLOCATION); no money moves.
+
+    artefacts: [{"artefact_id": ..., "amount": ...}] with invoices positive and credit notes /
+    payments on account (their payment_on_account id) negative. They must net to zero.
+    """
+    allocated = [{"artefact_id": str(a["artefact_id"]), "amount": round(float(a["amount"]), 2)} for a in artefacts]
+    if any(a["amount"] == 0 for a in allocated):
+        raise ValueError("allocated amounts can't be zero")
+    if len(allocated) < 2:
+        raise ValueError("an allocation needs at least two items")
+    if not all(a["artefact_id"] for a in allocated):
+        raise ValueError("every item needs an artefact_id")
+    if round(sum(a["amount"] for a in allocated), 2) != 0:
+        raise ValueError("allocated amounts must net to zero")
+    payload = {
+        "contact_allocation": {
+            "transaction_type_id": "VENDOR_ALLOCATION",
+            "contact_id": contact_id,
+            "date": on_date.isoformat(),
+            "allocated_artefacts": allocated,
+        }
+    }
+    if dry_run:
+        return {"status": "dry_run", "payload": payload}
+    business_id = _get_env("SAGE_BUSINESS_ID")
+    access_token = _refresh_access_token()
+    return {"status": "posted", "result": _post(access_token, business_id, "contact_allocations", payload)}

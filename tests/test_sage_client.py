@@ -328,3 +328,19 @@ def test_supplier_refund_type(monkeypatch):
     out = sage_client.post_supplier_payment("coop", "yu", date(2025, 12, 31), 1652.48, "r", [],
                                             on_account=True, refund=True)
     assert out["payload"]["contact_payment"]["transaction_type_id"] == "VENDOR_REFUND"
+
+
+def test_supplier_allocation_nets_to_zero(monkeypatch):
+    with pytest.raises(ValueError):
+        sage_client.post_supplier_allocation("edf", date(2026, 1, 7), [
+            {"artefact_id": "inv", "amount": 446.54}, {"artefact_id": "poa", "amount": -400}])
+    with pytest.raises(ValueError):
+        sage_client.post_supplier_allocation("edf", date(2026, 1, 7), [{"artefact_id": "inv", "amount": 0}])
+    posted = _live(monkeypatch, [])
+    out = sage_client.post_supplier_allocation("edf", date(2026, 1, 7), [
+        {"artefact_id": "inv", "amount": 446.54}, {"artefact_id": "poa", "amount": -446.54}], dry_run=False)
+    assert out["status"] == "posted"
+    ca = posted[0][1]["contact_allocation"]
+    assert posted[0][0].endswith("/contact_allocations")
+    assert ca["transaction_type_id"] == "VENDOR_ALLOCATION"
+    assert [a["amount"] for a in ca["allocated_artefacts"]] == [446.54, -446.54]

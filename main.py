@@ -1641,6 +1641,18 @@ async def sage_supplier_payment(request: Request) -> Dict[str, Any]:
     )
 
 
+@app.post("/sage/supplier-allocation")
+async def sage_supplier_allocation(request: Request) -> Dict[str, Any]:
+    """Allocate a supplier's existing invoices/credits/payments on account (yearend). Dry run unless "dry_run": false."""
+    from app.sage_client import post_supplier_allocation
+    p = await _bank_json(request)
+    return _bank_call(
+        post_supplier_allocation, p,
+        contact_id=p.get("contact_id"),
+        artefacts=p.get("artefacts") or [],
+    )
+
+
 @app.get("/sage/debug-businesses")
 async def sage_debug_businesses(request: Request) -> Dict[str, Any]:
     """Check what Sage businesses the token has access to and what SAGE_BUSINESS_ID is set to."""
