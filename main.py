@@ -50,6 +50,7 @@ from app.parsers.lewtress import parse_lewtress
 from app.parsers.biocare import parse_biocare
 from app.parsers.kinetic import parse_kinetic
 from app.parsers.yu_energy import parse_yu_energy
+from app.parsers.welsh_water import parse_welsh_water
 from app.parsers.hunts import parse_hunts
 from app.parsers.scott_fps import parse_scott_fps
 from app.parsers.feel_supreme import parse_feel_supreme
@@ -655,6 +656,14 @@ def _text_looks_like_yu_energy(text: str) -> bool:
         or "yü energy" in normalized
         or "yu energy retail" in normalized
         or "236 2276 15" in normalized  # VAT number
+    )
+
+
+def _text_looks_like_welsh_water(text: str) -> bool:
+    normalized = (text or "").lower()
+    return (
+        "dwrcymru.com" in normalized
+        or "771 1231 59" in normalized  # VAT number
     )
 
 
@@ -2207,6 +2216,8 @@ def _detect_and_parse(
         return [parse_kinetic(text)]
     elif _text_looks_like_yu_energy(text):
         return [parse_yu_energy(text)]
+    elif _text_looks_like_welsh_water(text):
+        return [parse_welsh_water(text)]
     elif is_feel_supreme_sender or _text_looks_like_feel_supreme(text):
         return [parse_feel_supreme(text)]
     elif is_blas_sender or _text_looks_like_blas_ar_fwyd(text):
